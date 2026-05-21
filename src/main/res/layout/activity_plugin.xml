@@ -12,30 +12,6 @@
         android:padding="24dp"
         android:paddingBottom="48dp">
 
-        <!-- 标题区 -->
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="@string/app_name"
-            android:textSize="20sp"
-            android:textStyle="bold"
-            android:textColor="#212121" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="@string/app_subtitle"
-            android:textSize="13sp"
-            android:textColor="#757575"
-            android:paddingTop="4dp"
-            android:paddingBottom="20dp" />
-
-        <View
-            android:layout_width="match_parent"
-            android:layout_height="1dp"
-            android:background="#E0E0E0"
-            android:layout_marginBottom="20dp" />
-
         <!-- 功能开关 -->
         <TextView
             android:layout_width="match_parent"
@@ -43,7 +19,7 @@
             android:text="@string/plugin_enabled_title"
             android:textSize="15sp"
             android:textStyle="bold"
-            android:textColor="#424242"
+            android:textColor="?android:attr/textColorPrimary"
             android:paddingBottom="12dp" />
 
         <LinearLayout
@@ -65,14 +41,14 @@
                     android:text="@string/plugin_enabled_label"
                     android:textSize="14sp"
                     android:textStyle="bold"
-                    android:textColor="#212121" />
+                    android:textColor="?android:attr/textColorPrimary" />
 
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="@string/plugin_enabled_hint"
                     android:textSize="12sp"
-                    android:textColor="#757575"
+                    android:textColor="?android:attr/textColorSecondary"
                     android:paddingTop="2dp" />
             </LinearLayout>
 
@@ -86,7 +62,7 @@
         <View
             android:layout_width="match_parent"
             android:layout_height="1dp"
-            android:background="#E0E0E0"
+            android:background="@color/divider"
             android:layout_marginBottom="20dp" />
 
         <!-- 连接状态 -->
@@ -96,7 +72,7 @@
             android:text="@string/connection_status_title"
             android:textSize="15sp"
             android:textStyle="bold"
-            android:textColor="#424242"
+            android:textColor="?android:attr/textColorPrimary"
             android:paddingBottom="8dp" />
 
         <TextView
@@ -110,7 +86,7 @@
         <View
             android:layout_width="match_parent"
             android:layout_height="1dp"
-            android:background="#E0E0E0"
+            android:background="@color/divider"
             android:layout_marginBottom="20dp" />
 
         <!-- POST 地址设置 -->
@@ -120,7 +96,7 @@
             android:text="@string/settings_title"
             android:textSize="15sp"
             android:textStyle="bold"
-            android:textColor="#424242"
+            android:textColor="?android:attr/textColorPrimary"
             android:paddingBottom="12dp" />
 
         <TextView
@@ -128,7 +104,7 @@
             android:layout_height="wrap_content"
             android:text="@string/current_url_label"
             android:textSize="12sp"
-            android:textColor="#757575"
+            android:textColor="?android:attr/textColorSecondary"
             android:paddingBottom="4dp" />
 
         <TextView
@@ -136,8 +112,8 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:textSize="13sp"
-            android:textColor="#1565C0"
-            android:background="#E8F0FE"
+            android:textColor="@color/url_text"
+            android:background="@color/url_background"
             android:padding="10dp"
             android:layout_marginBottom="16dp"
             android:maxLines="2"
@@ -149,7 +125,7 @@
             android:layout_height="wrap_content"
             android:text="@string/url_label"
             android:textSize="13sp"
-            android:textColor="#616161"
+            android:textColor="?android:attr/textColorSecondary"
             android:paddingBottom="4dp" />
 
         <EditText
@@ -193,7 +169,7 @@
         <View
             android:layout_width="match_parent"
             android:layout_height="1dp"
-            android:background="#E0E0E0"
+            android:background="@color/divider"
             android:layout_marginBottom="20dp" />
 
         <!-- 上次读取的剪贴板内容 -->
@@ -203,7 +179,7 @@
             android:text="@string/last_clipboard_title"
             android:textSize="15sp"
             android:textStyle="bold"
-            android:textColor="#424242"
+            android:textColor="?android:attr/textColorPrimary"
             android:paddingBottom="12dp" />
 
         <TextView
@@ -211,8 +187,8 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:textSize="14sp"
-            android:textColor="#424242"
-            android:background="#F5F5F5"
+            android:textColor="?android:attr/textColorPrimary"
+            android:background="@color/surface_code"
             android:padding="12dp"
             android:maxLines="2"
             android:ellipsize="end"
@@ -221,7 +197,7 @@
         <View
             android:layout_width="match_parent"
             android:layout_height="1dp"
-            android:background="#E0E0E0"
+            android:background="@color/divider"
             android:layout_marginBottom="20dp" />
 
         <!-- 调试日志 -->
@@ -239,7 +215,7 @@
                 android:text="@string/debug_log_title"
                 android:textSize="15sp"
                 android:textStyle="bold"
-                android:textColor="#424242" />
+                android:textColor="?android:attr/textColorPrimary" />
 
             <Button
                 android:id="@+id/refresh_log_button"
@@ -257,8 +233,8 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:textSize="11sp"
-            android:textColor="#212121"
-            android:background="#F5F5F5"
+            android:textColor="?android:attr/textColorPrimary"
+            android:background="@color/surface_code"
             android:padding="10dp"
             android:fontFamily="monospace"
             android:layout_marginBottom="24dp" />
@@ -267,7 +243,7 @@
         <View
             android:layout_width="match_parent"
             android:layout_height="1dp"
-            android:background="#E0E0E0"
+            android:background="@color/divider"
             android:layout_marginBottom="16dp" />
 
         <TextView
@@ -275,10 +251,9 @@
             android:layout_height="wrap_content"
             android:text="@string/footer_text"
             android:textSize="12sp"
-            android:textColor="#9E9E9E"
+            android:textColor="?android:attr/textColorSecondary"
             android:gravity="center"
             android:paddingBottom="8dp" />
 
     </LinearLayout>
 </ScrollView>
-

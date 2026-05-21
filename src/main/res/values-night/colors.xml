@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="divider">#424242</color>
+    <color name="surface_code">#2C2C2C</color>
+    <color name="url_text">#90CAF9</color>
+    <color name="url_background">#1A3A5C</color>
+
+    <color name="status_neutral">#9E9E9E</color>
+    <color name="status_info">#90CAF9</color>
+    <color name="status_success">#A5D6A7</color>
+    <color name="status_warning">#FFCC80</color>
+    <color name="status_error">#EF9A9A</color>
+</resources>

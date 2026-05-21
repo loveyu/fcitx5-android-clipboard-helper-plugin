@@ -7,7 +7,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.SharedPreferences
-import android.graphics.Color
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
@@ -24,11 +23,11 @@ import org.fcitx.fcitx5.android.plugin.clipboard.databinding.ActivityPluginBindi
 
 private const val TAG = "ClipboardPlugin"
 private const val ACTION_START_KEEPALIVE = "org.fcitx.fcitx5.android.plugin.clipboard.action.START_KEEPALIVE"
-private const val STATUS_COLOR_NEUTRAL = "#757575"
-private const val STATUS_COLOR_INFO = "#1565C0"
-private const val STATUS_COLOR_SUCCESS = "#2E7D32"
-private const val STATUS_COLOR_WARNING = "#E65100"
-private const val STATUS_COLOR_ERROR = "#B71C1C"
+private val STATUS_COLOR_NEUTRAL = R.color.status_neutral
+private val STATUS_COLOR_INFO = R.color.status_info
+private val STATUS_COLOR_SUCCESS = R.color.status_success
+private val STATUS_COLOR_WARNING = R.color.status_warning
+private val STATUS_COLOR_ERROR = R.color.status_error
 
 /** Main application ID of fcitx5-android — injected per build type via BuildConfig. */
 private val FCITX_APP_ID get() = BuildConfig.FCITX_APP_ID
@@ -359,7 +358,7 @@ class PluginActivity : Activity() {
                 )
             }
 
-            private fun finish(state: Pair<String, String>) {
+            private fun finish(state: Pair<String, Int>) {
                 if (statusProbeConnection === this) {
                     statusProbeConnection = null
                 }
@@ -402,9 +401,9 @@ class PluginActivity : Activity() {
         statusProbeConnection = null
     }
 
-    private fun renderConnectionStatus(text: String, color: String) {
+    private fun renderConnectionStatus(text: String, colorRes: Int) {
         binding.connectionStatusText.text = text
-        binding.connectionStatusText.setTextColor(Color.parseColor(color))
+        binding.connectionStatusText.setTextColor(getColor(colorRes))
     }
 
     private fun refreshLogcat() {
