@@ -29,17 +29,17 @@ val releaseStoreFile = resolveSigningStoreFile(
         ?: localProps.getProperty("signing.storeFile")
         ?: keystoreProps.getProperty("STORE_FILE")
 )
-val releaseStorePassword = System.getenv("SIGNING_STORE_PASSWORD")
-    ?: localProps.getProperty("signing.storePassword")
-    ?: keystoreProps.getProperty("STORE_PASSWORD")
+val releaseStorePassword = System.getenv("SIGNING_STORE_PASSWORD")?.takeIf { it.isNotBlank() }
+    ?: localProps.getProperty("signing.storePassword")?.takeIf { it.isNotBlank() }
+    ?: keystoreProps.getProperty("STORE_PASSWORD")?.takeIf { it.isNotBlank() }
     ?: ""
-val releaseKeyAlias = System.getenv("SIGNING_KEY_ALIAS")
-    ?: localProps.getProperty("signing.keyAlias")
-    ?: keystoreProps.getProperty("KEY_ALIAS")
+val releaseKeyAlias = System.getenv("SIGNING_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+    ?: localProps.getProperty("signing.keyAlias")?.takeIf { it.isNotBlank() }
+    ?: keystoreProps.getProperty("KEY_ALIAS")?.takeIf { it.isNotBlank() }
     ?: "fachp"
-val releaseKeyPassword = System.getenv("SIGNING_KEY_PASSWORD")
-    ?: localProps.getProperty("signing.keyPassword")
-    ?: keystoreProps.getProperty("KEY_PASSWORD")
+val releaseKeyPassword = System.getenv("SIGNING_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+    ?: localProps.getProperty("signing.keyPassword")?.takeIf { it.isNotBlank() }
+    ?: keystoreProps.getProperty("KEY_PASSWORD")?.takeIf { it.isNotBlank() }
     ?: releaseStorePassword
 
 val hasReleaseKey = releaseStoreFile?.isFile == true && releaseStorePassword.isNotEmpty()
@@ -86,9 +86,12 @@ android {
             }
         }
         val envVersionName = System.getenv("PLUGIN_VERSION")
-        val envVersionCode = System.getenv("PLUGIN_VERSION_CODE")
-        val fileVersionName = versionProps.getProperty("versionName")
-        val fileVersionCode = versionProps.getProperty("versionCode")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.removePrefix("v")
+        val envVersionCode = System.getenv("PLUGIN_VERSION_CODE")?.trim()?.takeIf { it.isNotEmpty() }
+        val fileVersionName = versionProps.getProperty("versionName")?.trim()?.takeIf { it.isNotEmpty() }
+        val fileVersionCode = versionProps.getProperty("versionCode")?.trim()?.takeIf { it.isNotEmpty() }
         val fallbackVersionName = "0.1.0"
         val fallbackVersionCode = 1000000
 

@@ -108,8 +108,14 @@ jobs:
 
       - name: Rename APK
         run: |
-          APK=$(find build/outputs/apk/release -name "*.apk" | head -1)
-          cp "$APK" "ClipboardPlugin-${{ github.ref_name }}-release.apk"
+          set -e
+          shopt -s nullglob
+          apks=(build/outputs/apk/release/*.apk)
+          if [ "${#apks[@]}" -ne 1 ]; then
+            echo "ERROR: expected 1 release APK, found ${#apks[@]}" >&2
+            exit 1
+          fi
+          cp "${apks[0]}" "ClipboardPlugin-${{ github.ref_name }}-release.apk"
 
       - name: Upload Release Artifact
         uses: actions/upload-artifact@v4
