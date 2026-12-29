@@ -28,7 +28,6 @@ private const val KEEPALIVE_TAG = "ClipboardPlugin"
 class BootCompletedReceiver : BroadcastReceiver() {
 
     companion object {
-        internal const val ACTION_QUICKBOOT_POWERON = "android.intent.action.QUICKBOOT_POWERON"
         private const val BOOT_START_DEDUP_MS = 5_000L
         private val lastStartDispatchAtMs = AtomicLong(0L)
 
@@ -43,8 +42,7 @@ class BootCompletedReceiver : BroadcastReceiver() {
         if (action !in setOf(
                 Intent.ACTION_BOOT_COMPLETED,
                 Intent.ACTION_USER_UNLOCKED,
-                Intent.ACTION_MY_PACKAGE_REPLACED,
-                ACTION_QUICKBOOT_POWERON
+                Intent.ACTION_MY_PACKAGE_REPLACED
             )
         ) {
             return
@@ -83,8 +81,9 @@ class BootCompletedReceiver : BroadcastReceiver() {
 
 /**
  * JobScheduler 看门狗：
- * 利用 Android 12+ JobService.onStartJob() 的前台服务豁免上下文，在插件被系统查杀或
- * 开机拉起受限时周期性检查并在失联时自动恢复连接。
+ * 在已放行电池优化白名单的设备上周期性检查并在插件失联时自动恢复连接。
+ * 注意：Android 12+ 常规 JobService 本身不具备后台启动 FGS 豁免，需依赖电池优化白名单；
+ * 未放行时记录诊断日志而非无效撞墙。
  */
 class PluginWatchdogJob : JobService() {
 
@@ -97,6 +96,8 @@ class PluginWatchdogJob : JobService() {
 
         fun schedule(context: Context) {
             val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return
+            // 已存在周期任务时不重复覆盖，避免每次打开设置页把 15 分钟计时归零
+            if (scheduler.getPendingJob(JOB_ID) != null) return
             val jobInfo = JobInfo.Builder(JOB_ID, ComponentName(context, PluginWatchdogJob::class.java))
                 .setPeriodic(WATCHDOG_INTERVAL_MS)
                 .setPersisted(true)
@@ -133,7 +134,13 @@ class PluginWatchdogJob : JobService() {
             cancel(this)
             return false
         }
-        if (MainService.isConnected()) {
+        if (MainService.isConnected() || MainService.status == MainService.Status.CONNECTING) {
+            return false
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            !KeepAlivePermissions.isBatteryOptimizationIgnored(this)
+        ) {
+            Log.w(KEEPALIVE_TAG, "Watchdog skipped: battery optimization not ignored on Android 12+")
             return false
         }
         Log.i(KEEPALIVE_TAG, "Watchdog restoring MainService (jobId=${params?.jobId ?: JOB_ID})")

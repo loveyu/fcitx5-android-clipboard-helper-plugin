@@ -2,7 +2,7 @@ package org.fcitx.fcitx5.android.plugin.clipboard
 
 import android.util.Base64
 import android.util.Log
-import java.io.OutputStreamWriter
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.Proxy
 import java.net.URI
@@ -20,6 +20,7 @@ import javax.net.ssl.X509TrustManager
 private const val TAG = "ClipboardHttpSender"
 private const val CONNECT_TIMEOUT_MS = 10_000
 private const val READ_TIMEOUT_MS = 10_000
+private const val MAX_DRAIN_BYTES = 8 * 1024
 
 /**
  * Sends clipboard data as HTTP POST with a coalescing queue:
@@ -33,6 +34,8 @@ object HttpSender {
     private val executor: ExecutorService = Executors.newSingleThreadExecutor { r ->
         Thread(r, "clipboard-http-sender").also { it.isDaemon = true }
     }
+
+    private val sleepLock = Object()
 
     /** Holds the next raw clipboard text to send (null = nothing queued). */
     private val pending = AtomicReference<String?>(null)
@@ -56,7 +59,7 @@ object HttpSender {
         Base64.encodeToString(bytes, Base64.NO_WRAP)
     }
 
-    internal var sleepFn: (Long) -> Unit = { ms -> Thread.sleep(ms) }
+    internal var sleepFn: (Long) -> Unit = { ms -> waitInterruptibly(ms) }
 
     internal var transport: ((url: String, payload: String, ignoreCert: Boolean) -> Int)? = null
 
@@ -67,8 +70,23 @@ object HttpSender {
     /** Enqueue raw clipboard text for background preview persistence, Base64 encoding and HTTP POST. */
     fun enqueueClipboard(text: String) {
         pending.set(text)
+        synchronized(sleepLock) { sleepLock.notifyAll() }
         if (sending.compareAndSet(false, true)) {
             executor.submit { sendLoop() }
+        }
+    }
+
+    private fun waitInterruptibly(delayMs: Long) {
+        if (delayMs <= 0L) return
+        val deadline = System.nanoTime() + delayMs * 1_000_000L
+        synchronized(sleepLock) {
+            while (pending.get() == null) {
+                val remainNs = deadline - System.nanoTime()
+                if (remainNs <= 0L) break
+                val remainMs = remainNs / 1_000_000L
+                val extraNs = (remainNs % 1_000_000L).toInt()
+                sleepLock.wait(remainMs, extraNs)
+            }
         }
     }
 
@@ -168,8 +186,9 @@ object HttpSender {
         }
     }
 
-    private fun executeHttpPost(url: String, payload: String, ignoreCert: Boolean): Int {
+    internal fun executeHttpPost(url: String, payload: String, ignoreCert: Boolean): Int {
         var connection: HttpURLConnection? = null
+        var keepAliveReusable = false
         try {
             val parsedUrl = URL(url)
             // Loopback targets (e.g. local mfca HTTP input on 127.0.0.1) must bypass system Wi-Fi HTTP proxies.
@@ -178,29 +197,54 @@ object HttpSender {
             } else {
                 parsedUrl.openConnection()
             }
+            val bodyBytes = payload.toByteArray(Charsets.UTF_8)
             connection = rawConn as HttpURLConnection
             connection.requestMethod = "POST"
+            connection.instanceFollowRedirects = false
             connection.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             connection.connectTimeout = CONNECT_TIMEOUT_MS
             connection.readTimeout = READ_TIMEOUT_MS
             connection.doOutput = true
+            connection.setFixedLengthStreamingMode(bodyBytes.size)
 
             if (ignoreCert && connection is HttpsURLConnection) {
                 connection.sslSocketFactory = trustAllSslContext.socketFactory
                 connection.hostnameVerifier = HostnameVerifier { _, _ -> true }
             }
 
-            OutputStreamWriter(connection.outputStream, Charsets.UTF_8).use { it.write(payload) }
+            connection.outputStream.use { it.write(bodyBytes) }
 
             val code = connection.responseCode
             val stream = runCatching {
                 if (code in 200..399) connection.inputStream else connection.errorStream
             }.getOrNull()
-            runCatching { stream?.close() }
+            keepAliveReusable = if (stream != null) {
+                drainQuietly(stream, MAX_DRAIN_BYTES)
+            } else {
+                true
+            }
             return code
         } finally {
-            connection?.disconnect()
+            // Only tear down the TCP socket on errors or oversized unread responses so HTTP Keep-Alive stays effective.
+            if (!keepAliveReusable) {
+                connection?.disconnect()
+            }
         }
+    }
+
+    private fun drainQuietly(stream: InputStream, maxBytes: Int): Boolean {
+        return runCatching {
+            stream.use { input ->
+                val buf = ByteArray(1024)
+                var total = 0
+                while (total <= maxBytes) {
+                    val n = input.read(buf)
+                    if (n < 0) return@use true
+                    total += n
+                }
+                false
+            }
+        }.getOrDefault(false)
     }
 
     fun buildPayload(data: String): String {
@@ -214,13 +258,20 @@ object HttpSender {
         return runCatching {
             val uri = URI(trimmed)
             val scheme = uri.scheme?.lowercase()
-            (scheme == "http" || scheme == "https") && !uri.host.isNullOrBlank()
+            val portValid = uri.port == -1 || uri.port in 1..65535
+            (scheme == "http" || scheme == "https") && !uri.host.isNullOrBlank() && portValid
         }.getOrDefault(false)
     }
 
     internal fun isLoopbackHost(host: String?): Boolean {
         val normalized = host?.trim()?.lowercase()?.removePrefix("[")?.removeSuffix("]") ?: return false
-        return normalized == "localhost" || normalized == "::1" || normalized == "127.0.0.1" || normalized.startsWith("127.")
+        if (normalized == "localhost" || normalized == "::1") return true
+        val parts = normalized.split('.')
+        if (parts.size != 4 || parts[0] != "127") return false
+        return parts.all { part ->
+            val n = part.toIntOrNull()
+            n != null && n in 0..255
+        }
     }
 
     /** Strips userinfo, query values and fragment before writing URLs to logcat or UI logs. */

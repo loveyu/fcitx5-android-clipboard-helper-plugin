@@ -36,24 +36,32 @@ val releaseStorePassword = System.getenv("SIGNING_STORE_PASSWORD")
 val releaseKeyAlias = System.getenv("SIGNING_KEY_ALIAS")
     ?: localProps.getProperty("signing.keyAlias")
     ?: keystoreProps.getProperty("KEY_ALIAS")
-    ?: "fcitx5-android-clipboard-plugin"
+    ?: "fachp"
 val releaseKeyPassword = System.getenv("SIGNING_KEY_PASSWORD")
     ?: localProps.getProperty("signing.keyPassword")
     ?: keystoreProps.getProperty("KEY_PASSWORD")
     ?: releaseStorePassword
 
-val hasReleaseKey = releaseStoreFile != null
+val hasReleaseKey = releaseStoreFile?.isFile == true && releaseStorePassword.isNotEmpty()
 val allowDebugReleaseSigning = (findProperty("allowDebugReleaseSigning") as? String)
     ?.equals("true", ignoreCase = true) == true
 
-val requestingReleaseTask = gradle.startParameter.taskNames.any {
-    it.contains("Release", ignoreCase = true)
-}
-if (requestingReleaseTask && !hasReleaseKey && !allowDebugReleaseSigning) {
-    throw GradleException(
-        "未检测到发布签名配置（请配置 SIGNING_STORE_FILE、local.properties 或 keystore.properties）。" +
-            "如需使用调试密钥本地测试 Release 包，请显式传入 -PallowDebugReleaseSigning=true。"
-    )
+// 通过 taskGraph 拦截全部 Release 打包路径（含 ./gradlew assemble 与 ./gradlew build）
+gradle.taskGraph.whenReady {
+    val wantsReleasePackage = allTasks.any {
+        it.name.contains("Release") &&
+            (it.name.startsWith("assemble") || it.name.startsWith("bundle") || it.name.startsWith("package"))
+    }
+    if (wantsReleasePackage && !hasReleaseKey && !allowDebugReleaseSigning) {
+        val detail = if (releaseStoreFile != null && !releaseStoreFile.isFile) {
+            "签名文件不存在：${releaseStoreFile.absolutePath}"
+        } else {
+            "未检测到有效发布签名配置（请配置 SIGNING_STORE_FILE / SIGNING_STORE_PASSWORD、local.properties 或 keystore.properties）"
+        }
+        throw GradleException(
+            "$detail。如需使用调试密钥本地测试 Release 包，请显式传入 -PallowDebugReleaseSigning=true。"
+        )
+    }
 }
 
 android {
@@ -108,7 +116,6 @@ android {
     signingConfigs {
         create("release") {
             storeFile = releaseStoreFile
-            storeType = "PKCS12"
             storePassword = releaseStorePassword
             keyAlias = releaseKeyAlias
             keyPassword = releaseKeyPassword

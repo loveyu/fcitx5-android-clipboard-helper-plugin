@@ -156,7 +156,12 @@
             <Button
                 android:id="@+id/btn_ignore_battery"
                 android:layout_width="match_parent"
-                android:layout_height="44dp"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:paddingStart="16dp"
+                android:paddingEnd="16dp"
+                android:paddingTop="10dp"
+                android:paddingBottom="10dp"
                 android:background="@drawable/bg_btn_secondary"
                 android:stateListAnimator="@null"
                 android:text="@string/keepalive_btn_battery"
@@ -169,7 +174,12 @@
             <Button
                 android:id="@+id/btn_app_settings"
                 android:layout_width="match_parent"
-                android:layout_height="44dp"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:paddingStart="16dp"
+                android:paddingEnd="16dp"
+                android:paddingTop="10dp"
+                android:paddingBottom="10dp"
                 android:background="@drawable/bg_btn_secondary"
                 android:stateListAnimator="@null"
                 android:text="@string/keepalive_btn_app_settings"
@@ -261,12 +271,9 @@
 
                 <CheckBox
                     android:id="@+id/ignore_cert_checkbox"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content" />
-
-                <TextView
-                    android:layout_width="wrap_content"
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
+                    android:minHeight="48dp"
                     android:text="@string/ignore_cert_label"
                     android:textColor="@color/text_primary"
                     android:textSize="13sp" />
@@ -275,7 +282,12 @@
             <Button
                 android:id="@+id/save_button"
                 android:layout_width="match_parent"
-                android:layout_height="46dp"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:paddingStart="16dp"
+                android:paddingEnd="16dp"
+                android:paddingTop="12dp"
+                android:paddingBottom="12dp"
                 android:background="@drawable/bg_btn_primary"
                 android:stateListAnimator="@null"
                 android:text="@string/save_settings"
@@ -341,13 +353,15 @@
                 <Button
                     android:id="@+id/refresh_log_button"
                     android:layout_width="wrap_content"
-                    android:layout_height="34dp"
+                    android:layout_height="wrap_content"
                     android:minWidth="64dp"
-                    android:minHeight="0dp"
+                    android:minHeight="48dp"
                     android:background="@drawable/bg_btn_secondary"
                     android:stateListAnimator="@null"
-                    android:paddingStart="14dp"
-                    android:paddingEnd="14dp"
+                    android:paddingStart="16dp"
+                    android:paddingEnd="16dp"
+                    android:paddingTop="8dp"
+                    android:paddingBottom="8dp"
                     android:text="@string/refresh_log"
                     android:textAllCaps="false"
                     android:textColor="@color/secondary_btn_text"

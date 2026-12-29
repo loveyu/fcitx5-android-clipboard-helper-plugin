@@ -105,16 +105,19 @@ class MainService : android.app.Service() {
             private set
         @Volatile var isBoundByFcitx: Boolean = false
             private set
+        @Volatile internal var statusListener: (() -> Unit)? = null
 
         fun isConnected(): Boolean = status == Status.CONNECTED
 
         internal fun setStatus(s: Status, reason: String? = null) {
             status = s
             failReason = reason
+            statusListener?.invoke()
         }
 
         internal fun setBoundByFcitx(bound: Boolean) {
             isBoundByFcitx = bound
+            statusListener?.invoke()
         }
 
         /**
@@ -150,6 +153,10 @@ class MainService : android.app.Service() {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val ipcExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "clipboard-ipc").also { it.isDaemon = true }
+    }
+    @Volatile
     private var remoteService: IFcitxRemoteService? = null
     private var keepAlive = false
     private var fcitxBound = false
@@ -178,20 +185,35 @@ class MainService : android.app.Service() {
             reconnectAttempts = 0
             remoteBinding = false
             remoteConnectionBound = true
-            remoteService = IFcitxRemoteService.Stub.asInterface(service)
-            try {
-                remoteService?.registerClipboardEntryTransformer(transformer)
-                setStatus(Status.CONNECTED)
-                Log.d(TAG, "Connected to fcitx5-android, transformer registered")
-            } catch (e: SecurityException) {
-                setStatus(Status.IPC_FAILED, "IPC 权限被拒绝，请确认插件与 fcitx5-android 使用相同签名证书")
-                Log.e(TAG, "Transformer registration denied — signing certificate mismatch? ${e.message}")
-                disconnectRemoteService()
-            } catch (e: Exception) {
-                val reason = e.message ?: e.javaClass.simpleName
-                setStatus(Status.IPC_FAILED, reason)
-                Log.e(TAG, "Transformer registration failed: $reason")
-                disconnectRemoteService()
+            val remote = IFcitxRemoteService.Stub.asInterface(service)
+            remoteService = remote
+            // Offload synchronous AIDL registration off the main thread to avoid ANR when host is busy.
+            ipcExecutor.execute {
+                try {
+                    remote.registerClipboardEntryTransformer(transformer)
+                    mainHandler.post {
+                        if (remoteService === remote) {
+                            setStatus(Status.CONNECTED)
+                            Log.d(TAG, "Connected to fcitx5-android, transformer registered")
+                        }
+                    }
+                } catch (e: SecurityException) {
+                    mainHandler.post {
+                        if (remoteService === remote) {
+                            setStatus(Status.IPC_FAILED, "IPC 权限被拒绝，请确认插件与 fcitx5-android 使用相同签名证书")
+                            Log.e(TAG, "Transformer registration denied — signing certificate mismatch? ${e.message}")
+                            disconnectRemoteService()
+                        }
+                    }
+                } catch (e: Exception) {
+                    val reason = e.message ?: e.javaClass.simpleName
+                    mainHandler.post {
+                        if (remoteService === remote) {
+                            Log.e(TAG, "Transformer registration failed (transient): $reason")
+                            handleDeadBinding("register failed: $reason")
+                        }
+                    }
+                }
             }
         }
 
@@ -216,6 +238,7 @@ class MainService : android.app.Service() {
 
     override fun onBind(intent: Intent): IBinder {
         fcitxBound = true
+        reconnectAttempts = 0
         setBoundByFcitx(true)
         // Once hosted by fcitx5-android, drop the fallback foreground notification.
         exitForegroundIfNeeded()
@@ -226,6 +249,7 @@ class MainService : android.app.Service() {
 
     override fun onRebind(intent: Intent?) {
         fcitxBound = true
+        reconnectAttempts = 0
         setBoundByFcitx(true)
         exitForegroundIfNeeded()
         Log.d(TAG, "Rebound by fcitx5-android")
@@ -236,11 +260,9 @@ class MainService : android.app.Service() {
         val requestedForeground = intent?.getBooleanExtra(EXTRA_START_FOREGROUND, false) == true
         if (requestedForeground) {
             if (!enterForeground()) {
-                // FGS startup was rejected by the OS; exit cleanly without crashing.
-                if (!fcitxBound) {
-                    stopSelf(startId)
-                    return START_NOT_STICKY
-                }
+                // Always stopSelf(startId) to clear the started state if FGS startup was rejected.
+                stopSelf(startId)
+                return START_NOT_STICKY
             }
         }
 
@@ -251,15 +273,19 @@ class MainService : android.app.Service() {
                 cancelReconnect()
                 disconnectRemoteService()
                 setStatus(Status.IDLE)
-                stopSelf(startId)
             }
+            stopSelf(startId)
             return START_NOT_STICKY
         }
 
         if (intent == null || intent.action == ACTION_START_KEEPALIVE) {
             keepAlive = true
+            reconnectAttempts = 0
             if (fcitxBound) {
                 exitForegroundIfNeeded()
+            } else if (!isInForeground) {
+                // START_STICKY restart (intent == null) or non-FG start: best-effort promote to foreground.
+                enterForeground()
             }
             val source = if (intent == null) "restarted by system" else "keepalive start"
             Log.d(TAG, "Keep-alive active ($source)")
@@ -271,11 +297,15 @@ class MainService : android.app.Service() {
     override fun onUnbind(intent: Intent?): Boolean {
         fcitxBound = false
         setBoundByFcitx(false)
-        if (!keepAlive) {
+        if (!keepAlive || !PreferenceStore.getEnabled(this)) {
+            keepAlive = false
             cancelReconnect()
             disconnectRemoteService()
             setStatus(Status.IDLE)
             stopSelf()
+        } else if (!isInForeground) {
+            // fcitx5 dropped its binding while keep-alive is enabled: restore foreground protection.
+            enterForeground()
         }
         Log.d(TAG, "Unbound from fcitx5-android plugin connection")
         // Return true so onRebind() is invoked if fcitx5-android binds again while keepAlive is active.
@@ -290,6 +320,7 @@ class MainService : android.app.Service() {
         fcitxBound = false
         setBoundByFcitx(false)
         setStatus(Status.IDLE)
+        ipcExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -353,6 +384,9 @@ class MainService : android.app.Service() {
                 runCatching { unbindService(connection) }
                 setStatus(Status.IPC_FAILED, "bindService 返回 false，请确认 fcitx5-android 已安装并运行")
                 Log.w(TAG, "bindService returned false ($source) — IPC service unavailable or permission denied")
+                if (keepAlive || fcitxBound) {
+                    scheduleReconnect("bindService false")
+                }
             }
         } catch (e: SecurityException) {
             remoteBinding = false
@@ -363,8 +397,15 @@ class MainService : android.app.Service() {
     }
 
     private fun disconnectRemoteService() {
-        runCatching { remoteService?.unregisterClipboardEntryTransformer(transformer) }
+        val remoteToUnregister = remoteService
         remoteService = null
+        if (remoteToUnregister != null) {
+            runCatching {
+                ipcExecutor.execute {
+                    runCatching { remoteToUnregister.unregisterClipboardEntryTransformer(transformer) }
+                }
+            }
+        }
         if (remoteConnectionBound || remoteBinding) {
             runCatching { unbindService(connection) }
         }
@@ -451,11 +492,22 @@ class PluginActivity : Activity() {
     private var statusProbeGeneration = 0
     private var statusProbeConnection: ServiceConnection? = null
     private val logcatGeneration = AtomicInteger(0)
+    @Volatile
+    private var activeLogcatProcess: Process? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val logcatExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "clipboard-logcat-reader").also { it.isDaemon = true }
     }
+    private val probeExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "clipboard-ipc-probe").also { it.isDaemon = true }
+    }
     private val delayedStatusRefresh = Runnable {
         if (isActive) refreshConnectionStatus()
+    }
+    private val serviceStatusListener: () -> Unit = {
+        mainHandler.post {
+            if (isActive) refreshConnectionStatus()
+        }
     }
 
     /** Guards background logcat threads from updating a paused/destroyed activity. */
@@ -488,9 +540,8 @@ class PluginActivity : Activity() {
                 }
             } else {
                 PluginWatchdogJob.cancel(this)
-                if (!MainService.isBoundByFcitx) {
-                    MainService.stopKeepAlive(this)
-                }
+                // Always clear started keep-alive state even when fcitx5 currently holds a binding.
+                MainService.stopKeepAlive(this)
             }
             binding.connectionStatusText.removeCallbacks(delayedStatusRefresh)
             binding.connectionStatusText.postDelayed(delayedStatusRefresh, 400)
@@ -528,37 +579,62 @@ class PluginActivity : Activity() {
     override fun onResume() {
         super.onResume()
         isActive = true
+        MainService.statusListener = serviceStatusListener
         val enabled = PreferenceStore.getEnabled(this)
         binding.enableSwitch.isChecked = enabled
+        var justStartedKeepAlive = false
         if (enabled) {
             PluginWatchdogJob.schedule(this)
             if (!MainService.isBoundByFcitx && !MainService.isConnected()) {
-                MainService.startKeepAlive(this, foreground = true)
+                justStartedKeepAlive = MainService.startKeepAlive(this, foreground = true)
             }
         }
         PreferenceStore.addOnChangeListener(this, prefsListener)
-        refreshDynamicState()
-        binding.connectionStatusText.removeCallbacks(delayedStatusRefresh)
-        binding.connectionStatusText.postDelayed(delayedStatusRefresh, 600)
+        refreshBatteryStatus()
+        refreshClipboardPreview()
+        refreshLogcat()
+        if (justStartedKeepAlive && MainService.status == MainService.Status.IDLE) {
+            // Avoid a duplicate cross-process bindService probe while MainService is already booting up.
+            renderConnectionStatus(
+                getString(R.string.connection_status_connecting),
+                STATUS_COLOR_INFO,
+                STATUS_BG_INFO
+            )
+            binding.connectionStatusText.removeCallbacks(delayedStatusRefresh)
+            binding.connectionStatusText.postDelayed(delayedStatusRefresh, 800)
+        } else {
+            refreshConnectionStatus()
+        }
     }
 
     override fun onPause() {
         super.onPause()
         isActive = false
+        if (MainService.statusListener === serviceStatusListener) {
+            MainService.statusListener = null
+        }
         binding.connectionStatusText.removeCallbacks(delayedStatusRefresh)
         cancelStatusProbe()
         PreferenceStore.removeOnChangeListener(this, prefsListener)
     }
 
     override fun onDestroy() {
+        activeLogcatProcess?.destroyForcibly()
+        activeLogcatProcess = null
         logcatExecutor.shutdownNow()
+        probeExecutor.shutdownNow()
         super.onDestroy()
     }
 
     private fun applyEdgeToEdgeInsets() {
         val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes = window.attributes.apply {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -701,38 +777,51 @@ class PluginActivity : Activity() {
             var bound = false
 
             override fun onServiceConnected(name: ComponentName, service: IBinder) {
-                val state = try {
-                    val loadedPlugins = IFcitxRemoteService.Stub.asInterface(service).getLoadedPlugins()
-                    if (loadedPlugins.containsKey(packageName)) {
+                val remote = IFcitxRemoteService.Stub.asInterface(service)
+                runCatching {
+                    probeExecutor.execute {
+                        val state = try {
+                            val loadedPlugins = remote.getLoadedPlugins()
+                            if (loadedPlugins.containsKey(packageName)) {
+                                Triple(
+                                    getString(R.string.connection_status_loaded_waiting),
+                                    STATUS_COLOR_NEUTRAL,
+                                    STATUS_BG_NEUTRAL
+                                )
+                            } else {
+                                Triple(
+                                    getString(R.string.connection_status_not_loaded),
+                                    STATUS_COLOR_WARNING,
+                                    STATUS_BG_WARNING
+                                )
+                            }
+                        } catch (e: SecurityException) {
+                            Triple(
+                                getString(R.string.connection_status_permission_denied),
+                                STATUS_COLOR_ERROR,
+                                STATUS_BG_ERROR
+                            )
+                        } catch (e: Exception) {
+                            Triple(
+                                getString(
+                                    R.string.connection_status_failed,
+                                    e.message ?: e.javaClass.simpleName
+                                ),
+                                STATUS_COLOR_ERROR,
+                                STATUS_BG_ERROR
+                            )
+                        }
+                        mainHandler.post { finish(state) }
+                    }
+                }.onFailure {
+                    finish(
                         Triple(
-                            getString(R.string.connection_status_loaded_waiting),
-                            STATUS_COLOR_NEUTRAL,
-                            STATUS_BG_NEUTRAL
-                        )
-                    } else {
-                        Triple(
-                            getString(R.string.connection_status_not_loaded),
+                            getString(R.string.connection_status_remote_unavailable),
                             STATUS_COLOR_WARNING,
                             STATUS_BG_WARNING
                         )
-                    }
-                } catch (e: SecurityException) {
-                    Triple(
-                        getString(R.string.connection_status_permission_denied),
-                        STATUS_COLOR_ERROR,
-                        STATUS_BG_ERROR
-                    )
-                } catch (e: Exception) {
-                    Triple(
-                        getString(
-                            R.string.connection_status_failed,
-                            e.message ?: e.javaClass.simpleName
-                        ),
-                        STATUS_COLOR_ERROR,
-                        STATUS_BG_ERROR
                     )
                 }
-                finish(state)
             }
 
             override fun onServiceDisconnected(name: ComponentName) {
@@ -840,18 +929,29 @@ class PluginActivity : Activity() {
 
     private fun readLogcat(): String {
         var process: Process? = null
+        var killer: Runnable? = null
         return try {
             process = ProcessBuilder(
                 "logcat", "-d", "-t", "3", "ClipboardPlugin:V", "ClipboardHttpSender:V", "*:S"
             ).redirectErrorStream(true).start()
-            val output = process.inputStream.bufferedReader().use { it.readText() }.trim()
-            if (!process.waitFor(3, TimeUnit.SECONDS)) {
-                process.destroyForcibly()
+            val started = process
+            activeLogcatProcess = started
+            // Enforce a hard 3s wall-clock cap even if logcat stdout stalls before EOF.
+            killer = Runnable { started.destroyForcibly() }.also {
+                mainHandler.postDelayed(it, 3_000L)
+            }
+            val output = started.inputStream.bufferedReader().use { it.readText() }.trim()
+            if (!started.waitFor(3, TimeUnit.SECONDS)) {
+                started.destroyForcibly()
             }
             output
         } catch (e: Exception) {
             "读取日志失败: ${e.message}"
         } finally {
+            killer?.let { mainHandler.removeCallbacks(it) }
+            if (activeLogcatProcess === process) {
+                activeLogcatProcess = null
+            }
             process?.destroy()
         }
     }

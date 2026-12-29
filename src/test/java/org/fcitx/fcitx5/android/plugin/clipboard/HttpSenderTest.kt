@@ -6,12 +6,17 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.BufferedReader
 import java.io.IOException
+import java.io.InputStreamReader
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.util.Base64
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class HttpSenderTest {
 
@@ -50,6 +55,8 @@ class HttpSenderTest {
         assertFalse(HttpSender.isValidHttpUrl("ftp://example.com/file"))
         assertFalse(HttpSender.isValidHttpUrl("file:///etc/passwd"))
         assertFalse(HttpSender.isValidHttpUrl("https://"))
+        assertFalse(HttpSender.isValidHttpUrl("http://127.0.0.1:0/clip"))
+        assertFalse(HttpSender.isValidHttpUrl("http://127.0.0.1:99999/clip"))
     }
 
     @Test
@@ -74,6 +81,8 @@ class HttpSenderTest {
         assertTrue(HttpSender.isLoopbackHost("[::1]"))
         assertFalse(HttpSender.isLoopbackHost("192.168.1.10"))
         assertFalse(HttpSender.isLoopbackHost("example.com"))
+        assertFalse(HttpSender.isLoopbackHost("127.example.com"))
+        assertFalse(HttpSender.isLoopbackHost("127.0.0.256"))
     }
 
     @Test
@@ -152,5 +161,66 @@ class HttpSenderTest {
         assertTrue(BootCompletedReceiver.shouldStartOnBroadcast(enabled = true, alreadyConnected = false))
         assertFalse(BootCompletedReceiver.shouldStartOnBroadcast(enabled = false, alreadyConnected = false))
         assertFalse(BootCompletedReceiver.shouldStartOnBroadcast(enabled = true, alreadyConnected = true))
+    }
+
+    @Test
+    fun executeHttpPostSendsFixedLengthJsonAndDoesNotFollowRedirects() {
+        val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val receivedRequestLine = AtomicReference<String>()
+        val receivedBody = AtomicReference<String>()
+        val requestCount = AtomicInteger(0)
+
+        val worker = Thread {
+            while (!server.isClosed) {
+                val socket = runCatching { server.accept() }.getOrNull() ?: break
+                socket.use { s ->
+                    val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
+                    val requestLine = reader.readLine() ?: return@use
+                    var contentLength = 0
+                    while (true) {
+                        val header = reader.readLine() ?: break
+                        if (header.isEmpty()) break
+                        if (header.lowercase().startsWith("content-length:")) {
+                            contentLength = header.substringAfter(':').trim().toIntOrNull() ?: 0
+                        }
+                    }
+                    val bodyChars = CharArray(contentLength)
+                    var readTotal = 0
+                    while (readTotal < contentLength) {
+                        val n = reader.read(bodyChars, readTotal, contentLength - readTotal)
+                        if (n <= 0) break
+                        readTotal += n
+                    }
+                    val body = String(bodyChars, 0, readTotal)
+                    requestCount.incrementAndGet()
+                    val response = if (requestLine.startsWith("POST /clip ")) {
+                        receivedRequestLine.set(requestLine)
+                        receivedBody.set(body)
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    } else {
+                        "HTTP/1.1 302 Found\r\nLocation: /target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    }
+                    s.getOutputStream().write(response.toByteArray(Charsets.UTF_8))
+                    s.getOutputStream().flush()
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val port = server.localPort
+            val payload = HttpSender.buildPayload("hello-world")
+            val okCode = HttpSender.executeHttpPost("http://127.0.0.1:$port/clip", payload, ignoreCert = false)
+            assertEquals(200, okCode)
+            assertTrue(receivedRequestLine.get().startsWith("POST /clip "))
+            assertEquals(payload, receivedBody.get())
+
+            val redirectCode = HttpSender.executeHttpPost("http://127.0.0.1:$port/redirect", payload, ignoreCert = false)
+            assertEquals(302, redirectCode)
+            // 302 不应自动跟随发第二次 GET 请求
+            assertEquals(2, requestCount.get())
+        } finally {
+            server.close()
+            worker.join(1_000)
+        }
     }
 }

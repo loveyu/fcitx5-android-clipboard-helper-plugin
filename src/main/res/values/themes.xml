@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- API 24–26 不支持 windowLightNavigationBar，保留系统默认深色导航栏避免浅底白图标不可见 -->
     <style name="AppTheme" parent="@android:style/Theme.DeviceDefault.Light.NoActionBar">
         <item name="android:windowBackground">@color/page_background</item>
         <item name="android:statusBarColor">@color/page_background</item>
-        <item name="android:navigationBarColor">@color/page_background</item>
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:colorAccent">@color/accent_primary</item>
     </style>

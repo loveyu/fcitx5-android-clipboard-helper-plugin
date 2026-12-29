@@ -52,7 +52,7 @@ IFcitxRemoteService
 > ⚠️ **签名要求**：fcitx5-android 的 IPC 权限为 `protectionLevel="signature"` 级别，要求插件与 fcitx5-android 使用**相同的签名证书**。若证书不匹配，`bindService()` 会因权限校验失败，导致无法注册 Transformer，从而无法监听剪贴板。
 >
 > - 若与**自行编译的 fcitx5-android 发布版**配合使用：使用相同密钥签名两个应用即可。
-> - 若与 **fcitx5-android 调试版**配合使用：无需配置发布密钥，构建系统会自动回退到调试密钥。
+> - 若仅需本地配合 **fcitx5-android 调试版**测试 Release 构型：显式传入 `-PallowDebugReleaseSigning=true` 允许回退调试密钥（默认缺密钥时 Release 构建会直接失败以防误发调试签名包）。
 > - 若与**官方渠道发布的 fcitx5-android**配合使用：由于无法获得其签名密钥，无法直接使用。
 
 #### 配置签名密钥
@@ -75,7 +75,7 @@ SIGNING_KEY_ALIAS=your_key_alias
 SIGNING_KEY_PASSWORD=your_key_password
 ```
 
-若以上均未配置，发布版将自动回退使用调试密钥，方便在本地配合 fcitx5-android 调试版进行测试。
+若上述均未配置，Release 打包默认快速失败；本地临时验证可显式传入 `-PallowDebugReleaseSigning=true` 回退使用调试密钥。
 
 可使用项目提供的脚本生成密钥库：
 

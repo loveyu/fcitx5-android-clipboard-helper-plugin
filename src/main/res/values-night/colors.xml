@@ -12,7 +12,7 @@
     <color name="text_secondary">#9CA3AF</color>
     <color name="text_on_accent">#FFFFFF</color>
 
-    <color name="accent_primary">#3B82F6</color>
+    <color name="accent_primary">#2563EB</color>
     <color name="accent_ripple">#33FFFFFF</color>
     <color name="secondary_btn_bg">#252B35</color>
     <color name="secondary_btn_stroke">#363E4D</color>
