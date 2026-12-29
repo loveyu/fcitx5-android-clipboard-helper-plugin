@@ -2,11 +2,17 @@ package org.fcitx.fcitx5.android.plugin.clipboard
 
 import android.app.Activity
 import android.app.Application
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.SharedPreferences
+import android.content.pm.ServiceInfo
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
@@ -20,9 +26,11 @@ import android.widget.Toast
 import org.fcitx.fcitx5.android.common.ipc.IClipboardEntryTransformer
 import org.fcitx.fcitx5.android.common.ipc.IFcitxRemoteService
 import org.fcitx.fcitx5.android.plugin.clipboard.databinding.ActivityPluginBinding
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 private const val TAG = "ClipboardPlugin"
-private const val ACTION_START_KEEPALIVE = "org.fcitx.fcitx5.android.plugin.clipboard.action.START_KEEPALIVE"
 private val STATUS_COLOR_NEUTRAL = R.color.status_neutral
 private val STATUS_COLOR_INFO = R.color.status_info
 private val STATUS_COLOR_SUCCESS = R.color.status_success
@@ -33,6 +41,7 @@ private val STATUS_COLOR_ERROR = R.color.status_error
 private val FCITX_APP_ID get() = BuildConfig.FCITX_APP_ID
 
 object AppContextHolder {
+    @Volatile
     private var appContext: Context? = null
     fun init(context: Context) { appContext = context.applicationContext }
     fun get(): Context? = appContext
@@ -51,11 +60,12 @@ class PluginApplication : Application() {
  * When fcitx5-android binds this service, we in turn bind back to fcitx5-android's
  * [IFcitxRemoteService] and register an [IClipboardEntryTransformer].  Every time
  * fcitx5-android processes a clipboard entry it calls [IClipboardEntryTransformer.transform];
- * we intercept the text, forward it via [HttpSender], and return it unchanged.
+ * we enqueue the text for background forwarding via [HttpSender] and return it unchanged.
  *
- * Note: this requires both apps to share the same signing certificate
- * (both debug builds use the standard Android debug keystore, which satisfies
- * the `protectionLevel="signature"` on the IPC permission).
+ * When fcitx5-android cannot bind us (e.g. blocked by OEM AutoStart policies), keep-alive
+ * startup from [PluginActivity] / [BootCompletedReceiver] / [PluginWatchdogJob] can temporarily
+ * host the reverse IPC registration using a low-priority remoteMessaging foreground service,
+ * and automatically drops the notification once fcitx5-android binds this service.
  */
 class MainService : android.app.Service() {
 
@@ -73,23 +83,73 @@ class MainService : android.app.Service() {
     }
 
     companion object {
+        internal const val ACTION_START_KEEPALIVE =
+            "org.fcitx.fcitx5.android.plugin.clipboard.action.START_KEEPALIVE"
+        internal const val EXTRA_START_FOREGROUND = "start_foreground"
+        private const val NOTIFICATION_CHANNEL_ID = "clipboard_plugin_keepalive"
+        private const val NOTIFICATION_ID = 1001
+        internal val RECONNECT_DELAYS_MS = longArrayOf(2_000L, 5_000L, 15_000L)
+
         @Volatile var status: Status = Status.IDLE
             private set
         @Volatile var failReason: String? = null
             private set
+        @Volatile var isBoundByFcitx: Boolean = false
+            private set
+
+        fun isConnected(): Boolean = status == Status.CONNECTED
 
         internal fun setStatus(s: Status, reason: String? = null) {
             status = s
             failReason = reason
         }
+
+        internal fun setBoundByFcitx(bound: Boolean) {
+            isBoundByFcitx = bound
+        }
+
+        /**
+         * 启动保活模式反连 fcitx5-android IPC。
+         * Android 12+ 后台上下文启动前台服务可能抛出 IllegalStateException（含 ForegroundServiceStartNotAllowedException）
+         * 或 SecurityException，均在此处捕获并返回 false 交由调用方走 JobService 兜底。
+         */
+        fun startKeepAlive(context: Context, foreground: Boolean): Boolean {
+            val intent = Intent(context, MainService::class.java).apply {
+                action = ACTION_START_KEEPALIVE
+                putExtra(EXTRA_START_FOREGROUND, foreground)
+            }
+            return try {
+                if (foreground && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+                true
+            } catch (e: SecurityException) {
+                Log.w(TAG, "startKeepAlive(fg=$foreground) denied: ${e.message}")
+                false
+            } catch (e: IllegalStateException) {
+                Log.w(TAG, "startKeepAlive(fg=$foreground) not allowed: ${e.message}")
+                false
+            }
+        }
+
+        /** 停止保活服务（统一使用 stopService，严禁通过 startForegroundService 触发停服）。 */
+        fun stopKeepAlive(context: Context) {
+            runCatching { context.stopService(Intent(context, MainService::class.java)) }
+        }
     }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var remoteService: IFcitxRemoteService? = null
     private var keepAlive = false
     private var fcitxBound = false
+    private var isInForeground = false
     private var remoteBinding = false
     private var remoteConnectionBound = false
-    private val messenger by lazy { Messenger(Handler(Looper.getMainLooper())) }
+    private var reconnectAttempts = 0
+    private var reconnectRunnable: Runnable? = null
+    private val messenger by lazy { Messenger(mainHandler) }
 
     private val transformer = object : IClipboardEntryTransformer.Stub() {
         override fun getPriority(): Int = 0
@@ -97,14 +157,16 @@ class MainService : android.app.Service() {
         override fun transform(clipboardText: String): String {
             if (!PreferenceStore.getEnabled(this@MainService)) return clipboardText
             Log.d(TAG, "Received clipboard text (${clipboardText.length} chars)")
-            PreferenceStore.saveLastClipboard(this@MainService, clipboardText)
-            HttpSender.enqueue(HttpSender.buildPayload(clipboardText))
+            // Keep the Binder callback non-blocking: offload preview persistence, Base64 encoding and HTTP POST.
+            HttpSender.enqueueClipboard(clipboardText)
             return clipboardText
         }
     }
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, service: IBinder) {
+            cancelReconnect()
+            reconnectAttempts = 0
             remoteBinding = false
             remoteConnectionBound = true
             remoteService = IFcitxRemoteService.Stub.asInterface(service)
@@ -125,53 +187,146 @@ class MainService : android.app.Service() {
         }
 
         override fun onServiceDisconnected(name: ComponentName) {
+            // AMS still retains this BIND_AUTO_CREATE connection until unbindService() or onBindingDied().
             remoteBinding = false
-            remoteConnectionBound = false
             remoteService = null
             setStatus(if (keepAlive || fcitxBound) Status.DISCONNECTED else Status.IDLE)
             Log.d(TAG, "Disconnected from fcitx5-android")
+        }
+
+        override fun onBindingDied(name: ComponentName) {
+            Log.w(TAG, "Binding died for fcitx5-android IPC, reconnecting")
+            handleDeadBinding("binding died")
+        }
+
+        override fun onNullBinding(name: ComponentName) {
+            Log.w(TAG, "Null binding received from fcitx5-android IPC")
+            handleDeadBinding("null binding")
         }
     }
 
     override fun onBind(intent: Intent): IBinder {
         fcitxBound = true
+        setBoundByFcitx(true)
+        // Once hosted by fcitx5-android, drop the fallback foreground notification.
+        exitForegroundIfNeeded()
         Log.d(TAG, "Bound by fcitx5-android")
         ensureRemoteConnection("bound by fcitx5-android")
         return messenger.binder
     }
 
+    override fun onRebind(intent: Intent?) {
+        fcitxBound = true
+        setBoundByFcitx(true)
+        exitForegroundIfNeeded()
+        Log.d(TAG, "Rebound by fcitx5-android")
+        ensureRemoteConnection("rebound by fcitx5-android")
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val requestedForeground = intent?.getBooleanExtra(EXTRA_START_FOREGROUND, false) == true
+        if (requestedForeground) {
+            if (!enterForeground()) {
+                // FGS startup was rejected by the OS; exit cleanly without crashing.
+                if (!fcitxBound) {
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+            }
+        }
+
+        if (!PreferenceStore.getEnabled(this)) {
+            keepAlive = false
+            exitForegroundIfNeeded()
+            if (!fcitxBound) {
+                cancelReconnect()
+                disconnectRemoteService()
+                setStatus(Status.IDLE)
+                stopSelf(startId)
+            }
+            return START_NOT_STICKY
+        }
+
         if (intent == null || intent.action == ACTION_START_KEEPALIVE) {
             keepAlive = true
-            Log.d(TAG, "Keep-alive start requested from plugin settings")
-            ensureRemoteConnection("started from plugin settings")
+            if (fcitxBound) {
+                exitForegroundIfNeeded()
+            }
+            val source = if (intent == null) "restarted by system" else "keepalive start"
+            Log.d(TAG, "Keep-alive active ($source)")
+            ensureRemoteConnection(source)
         }
         return START_STICKY
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
         fcitxBound = false
+        setBoundByFcitx(false)
         if (!keepAlive) {
+            cancelReconnect()
             disconnectRemoteService()
             setStatus(Status.IDLE)
             stopSelf()
         }
         Log.d(TAG, "Unbound from fcitx5-android plugin connection")
-        return false
+        // Return true so onRebind() is invoked if fcitx5-android binds again while keepAlive is active.
+        return true
     }
 
     override fun onDestroy() {
+        cancelReconnect()
         disconnectRemoteService()
-        if (!keepAlive && !fcitxBound) {
+        exitForegroundIfNeeded()
+        keepAlive = false
+        fcitxBound = false
+        setBoundByFcitx(false)
+        setStatus(Status.IDLE)
+        super.onDestroy()
+    }
+
+    private fun handleDeadBinding(reason: String) {
+        disconnectRemoteService()
+        if (keepAlive || fcitxBound) {
+            setStatus(Status.DISCONNECTED)
+            scheduleReconnect(reason)
+        } else {
             setStatus(Status.IDLE)
         }
-        super.onDestroy()
+    }
+
+    private fun scheduleReconnect(reason: String) {
+        if (reconnectAttempts >= RECONNECT_DELAYS_MS.size) {
+            Log.w(TAG, "Reconnect attempts exhausted after $reason")
+            return
+        }
+        cancelReconnect()
+        val delayMs = RECONNECT_DELAYS_MS[reconnectAttempts++]
+        val task = Runnable {
+            reconnectRunnable = null
+            if (keepAlive || fcitxBound) {
+                ensureRemoteConnection("reconnect #$reconnectAttempts ($reason)")
+            }
+        }
+        reconnectRunnable = task
+        mainHandler.postDelayed(task, delayMs)
+        Log.d(TAG, "Scheduled IPC reconnect in ${delayMs}ms ($reason)")
+    }
+
+    private fun cancelReconnect() {
+        reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
+        reconnectRunnable = null
     }
 
     private fun ensureRemoteConnection(source: String) {
         if (remoteService != null || remoteBinding) {
             Log.d(TAG, "Skip remote bind ($source): already connected or connecting")
             return
+        }
+        cancelReconnect()
+        if (remoteConnectionBound) {
+            // Release any stale binding left over from an earlier disconnect before binding fresh.
+            runCatching { unbindService(connection) }
+            remoteConnectionBound = false
         }
         try {
             remoteBinding = true
@@ -181,15 +336,18 @@ class MainService : android.app.Service() {
                 Context.BIND_AUTO_CREATE
             )
             if (bound) {
+                remoteConnectionBound = true
                 setStatus(Status.CONNECTING)
                 Log.d(TAG, "Binding to fcitx5-android IPC ($source)")
             } else {
                 remoteBinding = false
+                runCatching { unbindService(connection) }
                 setStatus(Status.IPC_FAILED, "bindService 返回 false，请确认 fcitx5-android 已安装并运行")
                 Log.w(TAG, "bindService returned false ($source) — IPC service unavailable or permission denied")
             }
         } catch (e: SecurityException) {
             remoteBinding = false
+            runCatching { unbindService(connection) }
             setStatus(Status.IPC_FAILED, "IPC 权限被拒绝，请确认插件与 fcitx5-android 使用相同签名证书")
             Log.e(TAG, "IPC bind denied ($source) — signing certificate mismatch? ${e.message}")
         }
@@ -204,6 +362,78 @@ class MainService : android.app.Service() {
         remoteBinding = false
         remoteConnectionBound = false
     }
+
+    private fun enterForeground(): Boolean {
+        val notification = buildKeepAliveNotification()
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            isInForeground = true
+            true
+        } catch (e: SecurityException) {
+            Log.w(TAG, "startForeground denied: ${e.message}")
+            false
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "startForeground not allowed: ${e.message}")
+            false
+        }
+    }
+
+    private fun exitForegroundIfNeeded() {
+        if (!isInForeground) return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        }
+        isInForeground = false
+    }
+
+    private fun buildKeepAliveNotification(): Notification {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(NotificationManager::class.java)
+            if (nm != null && nm.getNotificationChannel(NOTIFICATION_CHANNEL_ID) == null) {
+                val channel = NotificationChannel(
+                    NOTIFICATION_CHANNEL_ID,
+                    getString(R.string.keepalive_notification_channel_name),
+                    NotificationManager.IMPORTANCE_MIN
+                ).apply {
+                    setShowBadge(false)
+                }
+                nm.createNotificationChannel(channel)
+            }
+        }
+
+        val openSettingsIntent = Intent(this, PluginActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val pendingIntent = PendingIntent.getActivity(this, 0, openSettingsIntent, pendingFlags)
+
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, NOTIFICATION_CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+        return builder
+            .setSmallIcon(android.R.drawable.ic_menu_edit)
+            .setContentTitle(getString(R.string.keepalive_notification_title))
+            .setContentText(getString(R.string.keepalive_notification_text))
+            .setContentIntent(pendingIntent)
+            .setOngoing(true)
+            .build()
+    }
 }
 
 class PluginActivity : Activity() {
@@ -211,6 +441,13 @@ class PluginActivity : Activity() {
     private lateinit var binding: ActivityPluginBinding
     private var statusProbeGeneration = 0
     private var statusProbeConnection: ServiceConnection? = null
+    private val logcatGeneration = AtomicInteger(0)
+    private val logcatExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "clipboard-logcat-reader").also { it.isDaemon = true }
+    }
+    private val delayedStatusRefresh = Runnable {
+        if (isActive) refreshConnectionStatus()
+    }
 
     /** Guards background logcat threads from updating a paused/destroyed activity. */
     @Volatile
@@ -234,7 +471,22 @@ class PluginActivity : Activity() {
         binding.enableSwitch.isChecked = PreferenceStore.getEnabled(this)
         binding.enableSwitch.setOnCheckedChangeListener { _, checked ->
             PreferenceStore.setEnabled(this, checked)
+            if (checked) {
+                PluginWatchdogJob.schedule(this)
+                if (!MainService.isBoundByFcitx) {
+                    MainService.startKeepAlive(this, foreground = true)
+                }
+            } else {
+                PluginWatchdogJob.cancel(this)
+                if (!MainService.isBoundByFcitx) {
+                    MainService.stopKeepAlive(this)
+                }
+            }
+            binding.connectionStatusText.removeCallbacks(delayedStatusRefresh)
+            binding.connectionStatusText.postDelayed(delayedStatusRefresh, 400)
         }
+
+        setupKeepAliveSection()
 
         binding.urlInput.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -250,6 +502,10 @@ class PluginActivity : Activity() {
                 Toast.makeText(this, getString(R.string.url_empty_warning), Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
+            if (!HttpSender.isValidHttpUrl(url)) {
+                Toast.makeText(this, getString(R.string.url_invalid_warning), Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
             val ignoreCert = binding.ignoreCertCheckbox.isChecked
             PreferenceStore.save(this, url, ignoreCert)
             binding.currentUrlText.text = url
@@ -262,25 +518,70 @@ class PluginActivity : Activity() {
     override fun onResume() {
         super.onResume()
         isActive = true
-        startService(Intent(this, MainService::class.java).setAction(ACTION_START_KEEPALIVE))
+        val enabled = PreferenceStore.getEnabled(this)
+        binding.enableSwitch.isChecked = enabled
+        if (enabled) {
+            PluginWatchdogJob.schedule(this)
+            if (!MainService.isBoundByFcitx && !MainService.isConnected()) {
+                MainService.startKeepAlive(this, foreground = true)
+            }
+        }
         PreferenceStore.addOnChangeListener(this, prefsListener)
         refreshDynamicState()
-        binding.connectionStatusText.postDelayed({
-            if (isActive) refreshConnectionStatus()
-        }, 600)
+        binding.connectionStatusText.removeCallbacks(delayedStatusRefresh)
+        binding.connectionStatusText.postDelayed(delayedStatusRefresh, 600)
     }
 
     override fun onPause() {
         super.onPause()
         isActive = false
+        binding.connectionStatusText.removeCallbacks(delayedStatusRefresh)
         cancelStatusProbe()
         PreferenceStore.removeOnChangeListener(this, prefsListener)
     }
 
+    override fun onDestroy() {
+        logcatExecutor.shutdownNow()
+        super.onDestroy()
+    }
+
+    private fun setupKeepAliveSection() {
+        val isXiaomi = KeepAlivePermissions.isXiaomiDevice()
+        binding.keepaliveHintText.text = getString(
+            if (isXiaomi) R.string.keepalive_hint_xiaomi else R.string.keepalive_hint_generic
+        )
+        binding.btnIgnoreBattery.text = getString(
+            if (isXiaomi) R.string.keepalive_btn_battery_xiaomi else R.string.keepalive_btn_battery_generic
+        )
+        binding.btnXiaomiBattery.visibility = if (isXiaomi) View.VISIBLE else View.GONE
+
+        binding.btnIgnoreBattery.setOnClickListener {
+            KeepAlivePermissions.requestIgnoreBatteryOptimization(this)
+        }
+        binding.btnXiaomiBattery.setOnClickListener {
+            KeepAlivePermissions.openXiaomiBatteryStrategy(this)
+        }
+        binding.btnAppSettings.setOnClickListener {
+            KeepAlivePermissions.openAppDetailsSettings(this)
+        }
+    }
+
     private fun refreshDynamicState() {
+        refreshBatteryStatus()
         refreshClipboardPreview()
         refreshConnectionStatus()
         refreshLogcat()
+    }
+
+    private fun refreshBatteryStatus() {
+        val ignored = KeepAlivePermissions.isBatteryOptimizationIgnored(this)
+        binding.batteryStatusText.text = getString(
+            if (ignored) R.string.keepalive_battery_allowed else R.string.keepalive_battery_restricted
+        )
+        binding.batteryStatusText.setTextColor(
+            getColor(if (ignored) STATUS_COLOR_SUCCESS else STATUS_COLOR_WARNING)
+        )
+        binding.btnIgnoreBattery.visibility = if (ignored) View.GONE else View.VISIBLE
     }
 
     private fun refreshClipboardPreview() {
@@ -300,10 +601,17 @@ class PluginActivity : Activity() {
             }
             MainService.Status.CONNECTED -> {
                 cancelStatusProbe()
-                renderConnectionStatus(
-                    getString(R.string.connection_status_connected),
-                    STATUS_COLOR_SUCCESS
-                )
+                if (MainService.isBoundByFcitx) {
+                    renderConnectionStatus(
+                        getString(R.string.connection_status_connected),
+                        STATUS_COLOR_SUCCESS
+                    )
+                } else {
+                    renderConnectionStatus(
+                        getString(R.string.connection_status_connected_keepalive),
+                        STATUS_COLOR_WARNING
+                    )
+                }
             }
             MainService.Status.IPC_FAILED -> {
                 cancelStatusProbe()
@@ -358,6 +666,18 @@ class PluginActivity : Activity() {
                 )
             }
 
+            override fun onBindingDied(name: ComponentName) {
+                finish(
+                    getString(R.string.connection_status_remote_unavailable) to STATUS_COLOR_WARNING
+                )
+            }
+
+            override fun onNullBinding(name: ComponentName) {
+                finish(
+                    getString(R.string.connection_status_remote_unavailable) to STATUS_COLOR_WARNING
+                )
+            }
+
             private fun finish(state: Pair<String, Int>) {
                 if (statusProbeConnection === this) {
                     statusProbeConnection = null
@@ -381,6 +701,7 @@ class PluginActivity : Activity() {
             )
             if (!connection.bound) {
                 statusProbeConnection = null
+                runCatching { unbindService(connection) }
                 renderConnectionStatus(
                     getString(R.string.connection_status_remote_unavailable),
                     STATUS_COLOR_WARNING
@@ -388,6 +709,7 @@ class PluginActivity : Activity() {
             }
         } catch (e: SecurityException) {
             statusProbeConnection = null
+            runCatching { unbindService(connection) }
             renderConnectionStatus(
                 getString(R.string.connection_status_permission_denied),
                 STATUS_COLOR_ERROR
@@ -407,26 +729,36 @@ class PluginActivity : Activity() {
     }
 
     private fun refreshLogcat() {
-        Thread {
-            val output = readLogcat()
-            if (isActive) {
-                runOnUiThread {
-                    binding.logOutput.text = output.ifEmpty { getString(R.string.log_empty) }
+        val gen = logcatGeneration.incrementAndGet()
+        runCatching {
+            logcatExecutor.execute {
+                val output = readLogcat()
+                if (isActive && logcatGeneration.get() == gen) {
+                    runOnUiThread {
+                        if (isActive && logcatGeneration.get() == gen) {
+                            binding.logOutput.text = output.ifEmpty { getString(R.string.log_empty) }
+                        }
+                    }
                 }
             }
-        }.start()
+        }
     }
 
     private fun readLogcat(): String {
+        var process: Process? = null
         return try {
-            val process = Runtime.getRuntime().exec(
-                arrayOf("logcat", "-d", "-t", "3", "ClipboardPlugin:V", "ClipboardHttpSender:V", "*:S")
-            )
+            process = ProcessBuilder(
+                "logcat", "-d", "-t", "3", "ClipboardPlugin:V", "ClipboardHttpSender:V", "*:S"
+            ).redirectErrorStream(true).start()
             val output = process.inputStream.bufferedReader().use { it.readText() }.trim()
-            process.destroy()
+            if (!process.waitFor(3, TimeUnit.SECONDS)) {
+                process.destroyForcibly()
+            }
             output
         } catch (e: Exception) {
             "读取日志失败: ${e.message}"
+        } finally {
+            process?.destroy()
         }
     }
 

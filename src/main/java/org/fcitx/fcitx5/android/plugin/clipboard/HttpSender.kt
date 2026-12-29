@@ -4,6 +4,8 @@ import android.util.Base64
 import android.util.Log
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
+import java.net.Proxy
+import java.net.URI
 import java.net.URL
 import java.security.cert.X509Certificate
 import java.util.concurrent.ExecutorService
@@ -21,58 +23,162 @@ private const val READ_TIMEOUT_MS = 10_000
 
 /**
  * Sends clipboard data as HTTP POST with a coalescing queue:
- * only one in-flight request at a time; if a newer payload arrives while
- * one is in-flight, the newest value replaces any previously queued item.
+ * only one in-flight request at a time; if a newer clipboard text arrives while
+ * one is in-flight (or waiting to retry), the newest value replaces any queued item.
  */
 object HttpSender {
+
+    internal val RETRY_DELAYS_MS = longArrayOf(1_000L, 3_000L)
 
     private val executor: ExecutorService = Executors.newSingleThreadExecutor { r ->
         Thread(r, "clipboard-http-sender").also { it.isDaemon = true }
     }
 
-    /** Holds the next payload to send (null = nothing queued). */
+    /** Holds the next raw clipboard text to send (null = nothing queued). */
     private val pending = AtomicReference<String?>(null)
 
     /** True while the executor is actively running a send loop. */
     private val sending = AtomicBoolean(false)
 
-    /** Enqueue a payload. If a send loop is not running, start one. */
-    fun enqueue(payload: String) {
-        pending.set(payload)
+    private val trustAllSslContext: SSLContext by lazy {
+        val trustAll = object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+            override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
+        }
+        SSLContext.getInstance("TLS").also { ctx ->
+            ctx.init(null, arrayOf(trustAll), null)
+        }
+    }
+
+    // Minimal internal hooks so JVM unit tests can exercise coalescing and retry without mocking Android runtime.
+    internal var base64Encoder: (ByteArray) -> String = { bytes ->
+        Base64.encodeToString(bytes, Base64.NO_WRAP)
+    }
+
+    internal var sleepFn: (Long) -> Unit = { ms -> Thread.sleep(ms) }
+
+    internal var transport: ((url: String, payload: String, ignoreCert: Boolean) -> Int)? = null
+
+    internal var configProvider: (() -> Pair<String, Boolean>?)? = null
+
+    internal var onClipboardProcessed: ((String) -> Unit)? = null
+
+    /** Enqueue raw clipboard text for background preview persistence, Base64 encoding and HTTP POST. */
+    fun enqueueClipboard(text: String) {
+        pending.set(text)
         if (sending.compareAndSet(false, true)) {
             executor.submit { sendLoop() }
         }
     }
 
-    private fun sendLoop() {
+    internal fun sendLoop() {
         try {
             while (true) {
-                val msg = pending.getAndSet(null) ?: break
-                doSend(msg)
+                val text = pending.getAndSet(null) ?: break
+                processClipboard(text)
             }
         } finally {
             sending.set(false)
-            // Guard against a race: payload may have arrived between the while-check and set(false).
+            // Guard against a race: text may have arrived between the while-check and set(false).
             if (pending.get() != null && sending.compareAndSet(false, true)) {
                 executor.submit { sendLoop() }
             }
         }
     }
 
-    private fun doSend(payload: String) {
-        val appContext = AppContextHolder.get() ?: run {
-            Log.e(TAG, "No application context available, skipping send")
-            return
+    internal fun processClipboard(text: String) {
+        val callback = onClipboardProcessed
+        if (callback != null) {
+            callback(text)
+        } else {
+            AppContextHolder.get()?.let { ctx ->
+                PreferenceStore.saveLastClipboard(ctx, text)
+            }
         }
-        val url = PreferenceStore.getUrl(appContext)
+
+        val config = resolveConfig() ?: return
+        val (url, ignoreCert) = config
         if (url.isBlank()) {
             Log.w(TAG, "POST URL not configured, skipping send")
             return
         }
-        val ignoreCert = PreferenceStore.getIgnoreCert(appContext)
+        if (!isValidHttpUrl(url)) {
+            Log.e(TAG, "Invalid POST URL scheme or host, skipping send: url=${sanitizeUrlForLog(url)}")
+            return
+        }
 
+        val payload = buildPayload(text)
+        sendWithRetry(url, payload, ignoreCert)
+    }
+
+    private fun resolveConfig(): Pair<String, Boolean>? {
+        configProvider?.let { return it() }
+        val appContext = AppContextHolder.get() ?: run {
+            Log.e(TAG, "No application context available, skipping send")
+            return null
+        }
+        return PreferenceStore.getUrl(appContext) to PreferenceStore.getIgnoreCert(appContext)
+    }
+
+    private fun sendWithRetry(url: String, payload: String, ignoreCert: Boolean) {
+        val safeUrl = sanitizeUrlForLog(url)
+        val totalAttempts = RETRY_DELAYS_MS.size + 1
+        for (attempt in 0 until totalAttempts) {
+            val outcome = runCatching {
+                val customTransport = transport
+                if (customTransport != null) {
+                    customTransport(url, payload, ignoreCert)
+                } else {
+                    executeHttpPost(url, payload, ignoreCert)
+                }
+            }
+
+            if (outcome.isSuccess) {
+                val code = outcome.getOrThrow()
+                if (code in 200..299) {
+                    Log.i(TAG, "POST success, HTTP $code")
+                    return
+                }
+                val retryable = code >= 500
+                if (!retryable || attempt == totalAttempts - 1) {
+                    Log.e(TAG, "POST failed: HTTP $code, url=$safeUrl")
+                    return
+                }
+                Log.w(TAG, "POST retryable HTTP $code (attempt ${attempt + 1}/$totalAttempts), url=$safeUrl")
+            } else {
+                val err = outcome.exceptionOrNull()!!
+                val msg = "${err.javaClass.simpleName}: ${err.message}"
+                if (attempt == totalAttempts - 1) {
+                    Log.e(TAG, "POST failed: $msg, url=$safeUrl")
+                    return
+                }
+                Log.w(TAG, "POST retryable error (attempt ${attempt + 1}/$totalAttempts): $msg, url=$safeUrl")
+            }
+
+            // If a newer clipboard entry has arrived, drop this stale retry immediately.
+            if (pending.get() != null) return
+            try {
+                sleepFn(RETRY_DELAYS_MS[attempt])
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return
+            }
+            if (pending.get() != null) return
+        }
+    }
+
+    private fun executeHttpPost(url: String, payload: String, ignoreCert: Boolean): Int {
+        var connection: HttpURLConnection? = null
         try {
-            val connection = URL(url).openConnection() as HttpURLConnection
+            val parsedUrl = URL(url)
+            // Loopback targets (e.g. local mfca HTTP input on 127.0.0.1) must bypass system Wi-Fi HTTP proxies.
+            val rawConn = if (isLoopbackHost(parsedUrl.host)) {
+                parsedUrl.openConnection(Proxy.NO_PROXY)
+            } else {
+                parsedUrl.openConnection()
+            }
+            connection = rawConn as HttpURLConnection
             connection.requestMethod = "POST"
             connection.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             connection.connectTimeout = CONNECT_TIMEOUT_MS
@@ -80,39 +186,55 @@ object HttpSender {
             connection.doOutput = true
 
             if (ignoreCert && connection is HttpsURLConnection) {
-                connection.sslSocketFactory = trustAllSslContext().socketFactory
+                connection.sslSocketFactory = trustAllSslContext.socketFactory
                 connection.hostnameVerifier = HostnameVerifier { _, _ -> true }
             }
 
             OutputStreamWriter(connection.outputStream, Charsets.UTF_8).use { it.write(payload) }
 
             val code = connection.responseCode
-            connection.disconnect()
-
-            if (code in 200..299) {
-                Log.i(TAG, "POST success, HTTP $code")
-            } else {
-                Log.e(TAG, "POST failed: HTTP $code, url=$url")
-            }
-        } catch (e: Exception) {
-            val msg = "${e.javaClass.simpleName}: ${e.message}"
-            Log.e(TAG, "POST failed: $msg, url=$url")
+            val stream = runCatching {
+                if (code in 200..399) connection.inputStream else connection.errorStream
+            }.getOrNull()
+            runCatching { stream?.close() }
+            return code
+        } finally {
+            connection?.disconnect()
         }
     }
 
     fun buildPayload(data: String): String {
-        val encoded = Base64.encodeToString(data.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        val encoded = base64Encoder(data.toByteArray(Charsets.UTF_8))
         return """{"base64":"$encoded"}"""
     }
 
-    private fun trustAllSslContext(): SSLContext {
-        val trustAll = object : X509TrustManager {
-            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
-            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
-            override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
-        }
-        return SSLContext.getInstance("TLS").also { ctx ->
-            ctx.init(null, arrayOf(trustAll), null)
-        }
+    fun isValidHttpUrl(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return false
+        return runCatching {
+            val uri = URI(trimmed)
+            val scheme = uri.scheme?.lowercase()
+            (scheme == "http" || scheme == "https") && !uri.host.isNullOrBlank()
+        }.getOrDefault(false)
+    }
+
+    internal fun isLoopbackHost(host: String?): Boolean {
+        val normalized = host?.trim()?.lowercase()?.removePrefix("[")?.removeSuffix("]") ?: return false
+        return normalized == "localhost" || normalized == "::1" || normalized == "127.0.0.1" || normalized.startsWith("127.")
+    }
+
+    /** Strips userinfo, query values and fragment before writing URLs to logcat or UI logs. */
+    fun sanitizeUrlForLog(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return ""
+        return runCatching {
+            val uri = URI(trimmed)
+            val scheme = uri.scheme?.lowercase() ?: return "<invalid-url>"
+            val host = uri.host ?: return "<invalid-url>"
+            val portPart = if (uri.port != -1) ":${uri.port}" else ""
+            val pathPart = uri.rawPath.orEmpty()
+            val queryPart = if (uri.rawQuery != null) "?***" else ""
+            "$scheme://$host$portPart$pathPart$queryPart"
+        }.getOrElse { "<invalid-url>" }
     }
 }

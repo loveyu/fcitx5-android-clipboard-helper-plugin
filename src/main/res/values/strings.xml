@@ -8,7 +8,8 @@
     <string name="connection_status_title">fcitx5-android 连接状态</string>
     <string name="connection_status_checking">● 正在检测连接状态…</string>
     <string name="connection_status_connecting">● 连接中…</string>
-    <string name="connection_status_connected">● 已连接</string>
+    <string name="connection_status_connected">● 已连接（由输入法托管）</string>
+    <string name="connection_status_connected_keepalive">● 临时连接（输入法未绑定插件，后台易被清理；请开启自启动并将省电策略设为无限制）</string>
     <string name="connection_status_disconnected">● 已断开连接</string>
     <string name="connection_status_loaded_waiting">● 插件已加载，等待输入法启动后绑定服务</string>
     <string name="connection_status_not_loaded">● 插件尚未被 fcitx5-android 加载，请在插件管理中确认显示为“已加载”</string>
@@ -25,10 +26,24 @@
     <string name="save_settings">保存设置</string>
     <string name="settings_saved">设置已保存</string>
     <string name="url_empty_warning">地址不能为空</string>
+    <string name="url_invalid_warning">请输入有效的 http:// 或 https:// 地址</string>
     <string name="last_clipboard_title">上次读取的剪贴板内容</string>
     <string name="clipboard_empty">（暂无记录）</string>
     <string name="debug_log_title">调试日志（最近 3 条）</string>
     <string name="log_empty">（暂无日志）</string>
     <string name="refresh_log">刷新</string>
+    <string name="keepalive_title">后台保活与系统权限</string>
+    <string name="keepalive_battery_allowed">原生电池优化白名单：已放行</string>
+    <string name="keepalive_battery_restricted">原生电池优化白名单：未放行（重启及休眠保活易被拦截）</string>
+    <string name="keepalive_hint_xiaomi">HyperOS/MIUI 的「省电策略无限制」不等同于 Android 原生电池优化白名单，且输入法跨应用绑定插件需要开启「自启动」。建议依次放行原生电池优化、小米省电策略，并在应用设置中开启自启动。</string>
+    <string name="keepalive_hint_generic">建议放行系统电池优化白名单，并在系统应用设置中允许后台运行与自启动，确保输入法可随时绑定本插件。</string>
+    <string name="keepalive_btn_battery_xiaomi">原生电池优化</string>
+    <string name="keepalive_btn_battery_generic">忽略电池优化</string>
+    <string name="keepalive_btn_xiaomi_strategy">小米省电策略</string>
+    <string name="keepalive_btn_app_settings">系统应用设置（自启动）</string>
+    <string name="keepalive_open_settings_failed">无法打开系统设置，请手动在应用信息中配置</string>
+    <string name="keepalive_notification_channel_name">剪贴板插件后台保活</string>
+    <string name="keepalive_notification_title">剪贴板助手保活运行中</string>
+    <string name="keepalive_notification_text">未检测到输入法绑定，正在通过后台保活维持剪贴板转发；开启自启动后可自动隐藏此通知</string>
     <string name="footer_text">插件通过 IClipboardEntryTransformer 接口被动接收剪贴板内容，无需额外权限</string>
 </resources>

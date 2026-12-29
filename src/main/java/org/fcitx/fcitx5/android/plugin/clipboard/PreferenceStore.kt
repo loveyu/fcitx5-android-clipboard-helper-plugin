@@ -10,6 +10,7 @@ object PreferenceStore {
     private const val KEY_IGNORE_CERT = "ignore_cert"
     private const val KEY_LAST_CLIPBOARD = "last_clipboard"
     private const val KEY_ENABLED = "plugin_enabled"
+    internal const val MAX_CLIPBOARD_PREVIEW_CHARS = 512
 
     private fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -39,8 +40,13 @@ object PreferenceStore {
 
     fun saveLastClipboard(context: Context, text: String) {
         prefs(context).edit()
-            .putString(KEY_LAST_CLIPBOARD, text)
+            .putString(KEY_LAST_CLIPBOARD, truncatePreview(text))
             .apply()
+    }
+
+    internal fun truncatePreview(text: String, maxChars: Int = MAX_CLIPBOARD_PREVIEW_CHARS): String {
+        if (text.length <= maxChars) return text
+        return text.substring(0, maxChars) + "…"
     }
 
     fun addOnChangeListener(context: Context, listener: SharedPreferences.OnSharedPreferenceChangeListener) {
