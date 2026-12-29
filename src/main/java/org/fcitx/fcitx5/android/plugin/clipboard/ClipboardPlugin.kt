@@ -12,6 +12,7 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -22,6 +23,9 @@ import android.text.Editable
 import android.text.TextWatcher
 import android.util.Log
 import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
 import android.widget.Toast
 import org.fcitx.fcitx5.android.common.ipc.IClipboardEntryTransformer
 import org.fcitx.fcitx5.android.common.ipc.IFcitxRemoteService
@@ -32,10 +36,15 @@ import java.util.concurrent.atomic.AtomicInteger
 
 private const val TAG = "ClipboardPlugin"
 private val STATUS_COLOR_NEUTRAL = R.color.status_neutral
+private val STATUS_BG_NEUTRAL = R.color.status_neutral_bg
 private val STATUS_COLOR_INFO = R.color.status_info
+private val STATUS_BG_INFO = R.color.status_info_bg
 private val STATUS_COLOR_SUCCESS = R.color.status_success
+private val STATUS_BG_SUCCESS = R.color.status_success_bg
 private val STATUS_COLOR_WARNING = R.color.status_warning
+private val STATUS_BG_WARNING = R.color.status_warning_bg
 private val STATUS_COLOR_ERROR = R.color.status_error
+private val STATUS_BG_ERROR = R.color.status_error_bg
 
 /** Main application ID of fcitx5-android — injected per build type via BuildConfig. */
 private val FCITX_APP_ID get() = BuildConfig.FCITX_APP_ID
@@ -461,6 +470,7 @@ class PluginActivity : Activity() {
         super.onCreate(savedInstanceState)
         binding = ActivityPluginBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        applyEdgeToEdgeInsets()
 
         val savedUrl = PreferenceStore.getUrl(this)
         binding.currentUrlText.text = savedUrl.ifEmpty { getString(R.string.url_not_set) }
@@ -545,21 +555,59 @@ class PluginActivity : Activity() {
         super.onDestroy()
     }
 
+    private fun applyEdgeToEdgeInsets() {
+        val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
+            val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            window.insetsController?.setSystemBarsAppearance(if (isNight) 0 else mask, mask)
+        }
+        val baseLeft = binding.contentContainer.paddingLeft
+        val baseTop = binding.contentContainer.paddingTop
+        val baseRight = binding.contentContainer.paddingRight
+        val baseBottom = binding.contentContainer.paddingBottom
+        binding.root.setOnApplyWindowInsetsListener { _, insets ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bars = insets.getInsets(
+                    WindowInsets.Type.systemBars() or
+                        WindowInsets.Type.displayCutout() or
+                        WindowInsets.Type.ime()
+                )
+                binding.contentContainer.setPadding(
+                    baseLeft + bars.left,
+                    baseTop + bars.top,
+                    baseRight + bars.right,
+                    baseBottom + bars.bottom
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                binding.contentContainer.setPadding(
+                    baseLeft + insets.systemWindowInsetLeft,
+                    baseTop + insets.systemWindowInsetTop,
+                    baseRight + insets.systemWindowInsetRight,
+                    baseBottom + insets.systemWindowInsetBottom
+                )
+            }
+            insets
+        }
+        binding.root.requestApplyInsets()
+    }
+
     private fun setupKeepAliveSection() {
         val isXiaomi = KeepAlivePermissions.isXiaomiDevice()
         binding.keepaliveHintText.text = getString(
             if (isXiaomi) R.string.keepalive_hint_xiaomi else R.string.keepalive_hint_generic
         )
-        binding.btnIgnoreBattery.text = getString(
-            if (isXiaomi) R.string.keepalive_btn_battery_xiaomi else R.string.keepalive_btn_battery_generic
-        )
-        binding.btnXiaomiBattery.visibility = if (isXiaomi) View.VISIBLE else View.GONE
-
         binding.btnIgnoreBattery.setOnClickListener {
             KeepAlivePermissions.requestIgnoreBatteryOptimization(this)
-        }
-        binding.btnXiaomiBattery.setOnClickListener {
-            KeepAlivePermissions.openXiaomiBatteryStrategy(this)
         }
         binding.btnAppSettings.setOnClickListener {
             KeepAlivePermissions.openAppDetailsSettings(this)
@@ -578,8 +626,10 @@ class PluginActivity : Activity() {
         binding.batteryStatusText.text = getString(
             if (ignored) R.string.keepalive_battery_allowed else R.string.keepalive_battery_restricted
         )
-        binding.batteryStatusText.setTextColor(
-            getColor(if (ignored) STATUS_COLOR_SUCCESS else STATUS_COLOR_WARNING)
+        applyPillStyle(
+            binding.batteryStatusText,
+            if (ignored) STATUS_COLOR_SUCCESS else STATUS_COLOR_WARNING,
+            if (ignored) STATUS_BG_SUCCESS else STATUS_BG_WARNING
         )
         binding.btnIgnoreBattery.visibility = if (ignored) View.GONE else View.VISIBLE
     }
@@ -596,7 +646,8 @@ class PluginActivity : Activity() {
                 cancelStatusProbe()
                 renderConnectionStatus(
                     getString(R.string.connection_status_connecting),
-                    STATUS_COLOR_INFO
+                    STATUS_COLOR_INFO,
+                    STATUS_BG_INFO
                 )
             }
             MainService.Status.CONNECTED -> {
@@ -604,12 +655,14 @@ class PluginActivity : Activity() {
                 if (MainService.isBoundByFcitx) {
                     renderConnectionStatus(
                         getString(R.string.connection_status_connected),
-                        STATUS_COLOR_SUCCESS
+                        STATUS_COLOR_SUCCESS,
+                        STATUS_BG_SUCCESS
                     )
                 } else {
                     renderConnectionStatus(
                         getString(R.string.connection_status_connected_keepalive),
-                        STATUS_COLOR_WARNING
+                        STATUS_COLOR_WARNING,
+                        STATUS_BG_WARNING
                     )
                 }
             }
@@ -620,14 +673,16 @@ class PluginActivity : Activity() {
                         R.string.connection_status_failed,
                         MainService.failReason ?: getString(R.string.connection_status_unknown_reason)
                     ),
-                    STATUS_COLOR_ERROR
+                    STATUS_COLOR_ERROR,
+                    STATUS_BG_ERROR
                 )
             }
             MainService.Status.DISCONNECTED -> {
                 cancelStatusProbe()
                 renderConnectionStatus(
                     getString(R.string.connection_status_disconnected),
-                    STATUS_COLOR_WARNING
+                    STATUS_COLOR_WARNING,
+                    STATUS_BG_WARNING
                 )
             }
         }
@@ -635,7 +690,11 @@ class PluginActivity : Activity() {
 
     private fun probeIdleConnectionStatus() {
         cancelStatusProbe()
-        renderConnectionStatus(getString(R.string.connection_status_checking), STATUS_COLOR_NEUTRAL)
+        renderConnectionStatus(
+            getString(R.string.connection_status_checking),
+            STATUS_COLOR_NEUTRAL,
+            STATUS_BG_NEUTRAL
+        )
 
         val generation = ++statusProbeGeneration
         val connection = object : ServiceConnection {
@@ -645,40 +704,68 @@ class PluginActivity : Activity() {
                 val state = try {
                     val loadedPlugins = IFcitxRemoteService.Stub.asInterface(service).getLoadedPlugins()
                     if (loadedPlugins.containsKey(packageName)) {
-                        getString(R.string.connection_status_loaded_waiting) to STATUS_COLOR_NEUTRAL
+                        Triple(
+                            getString(R.string.connection_status_loaded_waiting),
+                            STATUS_COLOR_NEUTRAL,
+                            STATUS_BG_NEUTRAL
+                        )
                     } else {
-                        getString(R.string.connection_status_not_loaded) to STATUS_COLOR_WARNING
+                        Triple(
+                            getString(R.string.connection_status_not_loaded),
+                            STATUS_COLOR_WARNING,
+                            STATUS_BG_WARNING
+                        )
                     }
                 } catch (e: SecurityException) {
-                    getString(R.string.connection_status_permission_denied) to STATUS_COLOR_ERROR
+                    Triple(
+                        getString(R.string.connection_status_permission_denied),
+                        STATUS_COLOR_ERROR,
+                        STATUS_BG_ERROR
+                    )
                 } catch (e: Exception) {
-                    getString(
-                        R.string.connection_status_failed,
-                        e.message ?: e.javaClass.simpleName
-                    ) to STATUS_COLOR_ERROR
+                    Triple(
+                        getString(
+                            R.string.connection_status_failed,
+                            e.message ?: e.javaClass.simpleName
+                        ),
+                        STATUS_COLOR_ERROR,
+                        STATUS_BG_ERROR
+                    )
                 }
                 finish(state)
             }
 
             override fun onServiceDisconnected(name: ComponentName) {
                 finish(
-                    getString(R.string.connection_status_remote_unavailable) to STATUS_COLOR_WARNING
+                    Triple(
+                        getString(R.string.connection_status_remote_unavailable),
+                        STATUS_COLOR_WARNING,
+                        STATUS_BG_WARNING
+                    )
                 )
             }
 
             override fun onBindingDied(name: ComponentName) {
                 finish(
-                    getString(R.string.connection_status_remote_unavailable) to STATUS_COLOR_WARNING
+                    Triple(
+                        getString(R.string.connection_status_remote_unavailable),
+                        STATUS_COLOR_WARNING,
+                        STATUS_BG_WARNING
+                    )
                 )
             }
 
             override fun onNullBinding(name: ComponentName) {
                 finish(
-                    getString(R.string.connection_status_remote_unavailable) to STATUS_COLOR_WARNING
+                    Triple(
+                        getString(R.string.connection_status_remote_unavailable),
+                        STATUS_COLOR_WARNING,
+                        STATUS_BG_WARNING
+                    )
                 )
             }
 
-            private fun finish(state: Pair<String, Int>) {
+            private fun finish(state: Triple<String, Int, Int>) {
                 if (statusProbeConnection === this) {
                     statusProbeConnection = null
                 }
@@ -687,7 +774,7 @@ class PluginActivity : Activity() {
                     bound = false
                 }
                 if (isActive && statusProbeGeneration == generation && MainService.status == MainService.Status.IDLE) {
-                    renderConnectionStatus(state.first, state.second)
+                    renderConnectionStatus(state.first, state.second, state.third)
                 }
             }
         }
@@ -704,7 +791,8 @@ class PluginActivity : Activity() {
                 runCatching { unbindService(connection) }
                 renderConnectionStatus(
                     getString(R.string.connection_status_remote_unavailable),
-                    STATUS_COLOR_WARNING
+                    STATUS_COLOR_WARNING,
+                    STATUS_BG_WARNING
                 )
             }
         } catch (e: SecurityException) {
@@ -712,7 +800,8 @@ class PluginActivity : Activity() {
             runCatching { unbindService(connection) }
             renderConnectionStatus(
                 getString(R.string.connection_status_permission_denied),
-                STATUS_COLOR_ERROR
+                STATUS_COLOR_ERROR,
+                STATUS_BG_ERROR
             )
         }
     }
@@ -723,9 +812,14 @@ class PluginActivity : Activity() {
         statusProbeConnection = null
     }
 
-    private fun renderConnectionStatus(text: String, colorRes: Int) {
+    private fun renderConnectionStatus(text: String, textColorRes: Int, bgColorRes: Int) {
         binding.connectionStatusText.text = text
-        binding.connectionStatusText.setTextColor(getColor(colorRes))
+        applyPillStyle(binding.connectionStatusText, textColorRes, bgColorRes)
+    }
+
+    private fun applyPillStyle(view: android.widget.TextView, textColorRes: Int, bgColorRes: Int) {
+        view.setTextColor(getColor(textColorRes))
+        view.background?.mutate()?.setTint(getColor(bgColorRes))
     }
 
     private fun refreshLogcat() {

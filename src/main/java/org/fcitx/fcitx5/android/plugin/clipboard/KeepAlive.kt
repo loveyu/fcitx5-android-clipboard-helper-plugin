@@ -188,17 +188,6 @@ object KeepAlivePermissions {
         return false
     }
 
-    /** 打开小米安全中心的省电策略页（控制小米 Millet 无限制策略），不可用时回退应用详情页。 */
-    @SuppressLint("BatteryLife")
-    fun openXiaomiBatteryStrategy(context: Context) {
-        val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-            data = Uri.parse("package:${context.packageName}")
-            setPackage("com.miui.securitycenter")
-        }
-        runCatching { context.startActivity(intent) }
-            .onFailure { openAppDetailsSettings(context) }
-    }
-
     fun openAppDetailsSettings(context: Context) {
         val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
             data = Uri.fromParts("package", context.packageName, null)

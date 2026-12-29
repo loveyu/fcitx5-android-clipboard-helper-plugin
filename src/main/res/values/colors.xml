@@ -1,13 +1,35 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="divider">#E0E0E0</color>
-    <color name="surface_code">#F5F5F5</color>
-    <color name="url_text">#1565C0</color>
-    <color name="url_background">#E8F0FE</color>
+    <color name="page_background">#F3F5F8</color>
+    <color name="card_background">#FFFFFF</color>
+    <color name="card_stroke">#E5E9F0</color>
+    <color name="input_background">#F6F8FA</color>
+    <color name="input_stroke">#D5DCE6</color>
+    <color name="surface_code">#F6F8FA</color>
+    <color name="divider">#E8ECF2</color>
 
-    <color name="status_neutral">#757575</color>
-    <color name="status_info">#1565C0</color>
-    <color name="status_success">#2E7D32</color>
-    <color name="status_warning">#E65100</color>
-    <color name="status_error">#B71C1C</color>
+    <color name="text_primary">#111827</color>
+    <color name="text_secondary">#6B7280</color>
+    <color name="text_on_accent">#FFFFFF</color>
+
+    <color name="accent_primary">#2563EB</color>
+    <color name="accent_ripple">#33FFFFFF</color>
+    <color name="secondary_btn_bg">#EEF2F7</color>
+    <color name="secondary_btn_stroke">#DCE3EC</color>
+    <color name="secondary_btn_text">#1F2937</color>
+    <color name="secondary_btn_ripple">#1A2563EB</color>
+
+    <color name="url_text">#1D4ED8</color>
+    <color name="url_background">#EFF6FF</color>
+
+    <color name="status_neutral">#4B5563</color>
+    <color name="status_neutral_bg">#F3F4F6</color>
+    <color name="status_info">#1D4ED8</color>
+    <color name="status_info_bg">#EFF6FF</color>
+    <color name="status_success">#15803D</color>
+    <color name="status_success_bg">#ECFDF3</color>
+    <color name="status_warning">#B45309</color>
+    <color name="status_warning_bg">#FFFBEB</color>
+    <color name="status_error">#B91C1C</color>
+    <color name="status_error_bg">#FEF2F2</color>
 </resources>
